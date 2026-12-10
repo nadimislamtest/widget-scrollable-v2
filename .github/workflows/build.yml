@@ -10,7 +10,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Allows uploading just the project zip to the repository (handy from a phone).
       - name: Unpack project zip if needed
         run: |
           if [ ! -f settings.gradle.kts ]; then
@@ -25,7 +24,6 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # Optional: sign the release APK with your own key (see README).
       - name: Prepare release key
         env:
           KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -35,12 +33,39 @@ jobs:
             echo "RELEASE_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
           fi
 
-      - name: Test and build
+      # Maven Central occasionally rate-limits CI runners (HTTP 429).
+      # Put Google's Maven Central mirror first, then retain the original repos.
+      - name: Configure dependency mirror
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("settings.gradle.kts")
+          s = p.read_text()
+          mirror = 'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }'
+          s = s.replace("mavenCentral()", mirror + "\\n        mavenCentral()")
+          p.write_text(s)
+          PY
+
+      - name: Test and build (retry transient repository errors)
         env:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: bash gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+        run: |
+          set +e
+          for attempt in 1 2 3 4; do
+            echo "Gradle build attempt $attempt/4"
+            bash gradlew --no-daemon --refresh-dependencies testDebugUnitTest assembleDebug assembleRelease --stacktrace
+            result=$?
+            if [ "$result" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              echo "Build failed; waiting before retry..."
+              sleep $((attempt * 25))
+            fi
+          done
+          exit "$result"
 
       - uses: actions/upload-artifact@v4
         with:
